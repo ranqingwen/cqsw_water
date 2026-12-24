@@ -19,11 +19,15 @@
 """
 
 import base64
+import http.client
+import ipaddress
 import json
 import logging
 import secrets
-import urllib.request
-import urllib.error
+import socket
+import ssl
+import time
+from urllib.parse import urlencode, urlsplit
 from datetime import datetime
 
 _LOGGER = logging.getLogger(__name__)
@@ -201,15 +205,146 @@ def b64url_encode(data: bytes) -> str:
 
 
 # ====================== HTTP ======================
+HOST = "kf.cncqsw.com"
+TIMEOUT = 30          # 单次请求超时 (秒)
+RETRIES = 3           # 每次更新里单个请求最多试 3 轮 (每轮遍历候选 IP)
+RETRY_BACKOFF = 2.0   # 轮与轮之间退避基数 (秒)
+
+# 系统 DNS 被透明代理 (passwall2 / OpenClash 的 fake-ip 等) 劫持时, 解析出来的是
+# 198.18.0.0/15 之类的"假 IP", 直接连会 TLS 握手被掐断
+# (SSL: UNEXPECTED_EOF_WHILE_READING)。这时改用 DoH 解析真实公网 IP 直连。
+_SUSPECT_NETS = tuple(
+    ipaddress.ip_network(c)
+    for c in (
+        "198.18.0.0/15", "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12",
+        "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16", "0.0.0.0/8",
+    )
+)
+
+DOH_ENDPOINTS = ("https://223.5.5.5/resolve", "https://1.12.12.12/dns-query")
+_DOH_CACHE = {}       # host -> (时间戳, [ip, ...])
+_DOH_TTL = 600        # DoH 结果缓存 10 分钟 (一轮抓取有十几次请求)
+
+
+def _is_suspect_ip(ip):
+    """是否是 fake-ip / 内网保留地址 (不能直接拿来做公网 HTTPS 连接)。"""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return True
+    return any(addr in net for net in _SUSPECT_NETS)
+
+
+def _system_ips(host):
+    try:
+        infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except OSError as err:
+        _LOGGER.debug("系统 DNS 解析失败 (%s): %s", host, err)
+        return []
+    out = []
+    for info in infos:
+        ip = info[4][0]
+        if ip not in out:
+            out.append(ip)
+    return out
+
+
+def _doh_ips(host):
+    """DoH 解析 A 记录 (结果缓存 10 分钟); 全部失败返回空列表。"""
+    now = time.time()
+    hit = _DOH_CACHE.get(host)
+    if hit and now - hit[0] < _DOH_TTL:
+        return hit[1]
+
+    ips = []
+    for endpoint in DOH_ENDPOINTS:
+        try:
+            u = urlsplit(endpoint)
+            conn = http.client.HTTPSConnection(
+                u.hostname, u.port or 443, timeout=8,
+                context=ssl.create_default_context(),
+            )
+            try:
+                conn.request(
+                    "GET",
+                    "%s?%s" % (u.path, urlencode({"name": host, "type": "A"})),
+                    headers={"Accept": "application/dns-json", "User-Agent": UA},
+                )
+                raw = conn.getresponse().read().decode("utf-8", "ignore")
+            finally:
+                conn.close()
+            for ans in (json.loads(raw).get("Answer") or []):
+                ip = ans.get("data")
+                if ans.get("type") == 1 and ip and ip not in ips:
+                    ips.append(ip)
+            if ips:
+                break
+        except Exception as err:  # noqa: BLE001 - DoH 不可用就退回系统 DNS
+            _LOGGER.debug("DoH 解析失败 (%s): %s", endpoint, err)
+
+    _DOH_CACHE[host] = (now, ips)
+    return ips
+
+
+def _candidate_ips(host):
+    """候选连接 IP: 真实公网 IP 在前, 系统 DNS 给的"假 IP"在后 (兜底)。"""
+    sys_ips = _system_ips(host)
+    real = [ip for ip in sys_ips if not _is_suspect_ip(ip)]
+    fake = [ip for ip in sys_ips if _is_suspect_ip(ip)]
+    if not real:
+        real = _doh_ips(host)
+        if real:
+            _LOGGER.debug("系统 DNS 返回疑似 fake-ip %s, 改用 DoH 解析: %s",
+                          sys_ips, real)
+    return real + fake
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """TCP 连指定 IP, 但 SNI / 证书校验 / Host 头仍用域名。"""
+
+    def __init__(self, ip, server_hostname, port=443, timeout=TIMEOUT, context=None):
+        super().__init__(ip, port, timeout=timeout, context=context)
+        self._server_hostname = server_hostname
+
+    def connect(self):
+        sock = socket.create_connection((self.host, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(
+            sock, server_hostname=self._server_hostname
+        )
+
+
+def _request(method, target, data, headers, ip):
+    """发一次请求, 返回 (响应文本, Set-Cookie, TLS 版本)。"""
+    conn = _PinnedHTTPSConnection(
+        ip, HOST, timeout=TIMEOUT, context=ssl.create_default_context()
+    )
+    try:
+        conn.request(method, target, body=data, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", "ignore")
+        set_cookie = resp.getheader("Set-Cookie")
+        tls = conn.sock.version() if conn.sock else None
+    finally:
+        conn.close()
+    return raw, set_cookie, tls
+
+
 def _http(method, path, body=None, cookie_header=None, as_json=True):
-    url = BASE + path
+    """统一请求入口。
+
+    - 多候选 IP (真实 IP 优先) × 3 轮重试, 任一成功即返回
+    - 4xx/5xx 也读 body 交给上层判断 (与旧 urllib 版行为一致)
+    - 全部失败: 记一条带 DNS 结果与已试 IP 的 warning, 返回 _http_error 结构
+    """
     data = None
     headers = {
         "User-Agent": UA,
         "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "zh-CN,zh;q=0.9",
         "X-Requested-With": "XMLHttpRequest",
         "Origin": "https://kf.cncqsw.com",
         "Referer": "https://kf.cncqsw.com/sw-mobile/",
+        "Host": HOST,
     }
     if cookie_header:
         headers["Cookie"] = cookie_header
@@ -219,22 +354,40 @@ def _http(method, path, body=None, cookie_header=None, as_json=True):
         else:
             data = body if isinstance(body, bytes) else str(body).encode("utf-8")
         headers["Content-Type"] = "application/json;charset=UTF-8"
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    try:
-        r = urllib.request.urlopen(req, timeout=30)
-        raw = r.read().decode("utf-8", "ignore")
-        set_cookie = r.headers.get("Set-Cookie")
-    except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", "ignore")
-        set_cookie = e.headers.get("Set-Cookie")
-    except urllib.error.URLError as e:
-        return {"_http_error": True, "_raw": str(e)}, None
-    if as_json:
-        try:
-            return json.loads(raw), set_cookie
-        except json.JSONDecodeError:
-            return {"_raw": raw, "_http_error": True}, set_cookie
-    return raw, set_cookie
+
+    u = urlsplit(BASE + path)
+    target = u.path + (("?" + u.query) if u.query else "")
+
+    last_err = None
+    tried = []
+    for attempt in range(RETRIES):
+        cands = _candidate_ips(HOST)
+        if attempt > 0 and not any(not _is_suspect_ip(ip) for ip in cands):
+            break  # 只剩"假 IP"时不再空转 (几乎必然连不上, 白等 3 轮超时)
+        for ip in cands:
+            try:
+                raw, set_cookie, _tls = _request(method, target, data, headers, ip)
+                if as_json:
+                    try:
+                        return json.loads(raw), set_cookie
+                    except json.JSONDecodeError:
+                        return {"_raw": raw, "_http_error": True}, set_cookie
+                return raw, set_cookie
+            except Exception as err:  # noqa: BLE001 - 换 IP / 重试
+                last_err = err
+                tried.append("%s(%s)" % (ip, type(err).__name__))
+                _LOGGER.debug("请求 %s %s 失败 (ip=%s, 第 %d 轮): %s",
+                              method, target, ip, attempt + 1, err)
+        if attempt < RETRIES - 1:
+            time.sleep(RETRY_BACKOFF * (attempt + 1))
+
+    _LOGGER.warning(
+        "请求失败: %s %s | 已尝试: %s | 系统DNS=%s | DoH=%s | 最后错误: %s",
+        method, target, ", ".join(tried) or "无", _system_ips(HOST),
+        _doh_ips(HOST), last_err,
+    )
+    return {"_http_error": True, "_raw": str(last_err)}, None
+
 
 
 # ====================== 通用字段提取 ======================

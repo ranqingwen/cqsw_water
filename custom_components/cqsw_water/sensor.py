@@ -35,6 +35,7 @@ from .const import (
     DEFAULT_TIER_PRICES,
     DOMAIN,
     ENTITY_PREFIX,
+    FAIL_RETRY_HOURS,
     LEGACY_CACHE_FILENAME,
 )
 from .api import CqSwApi
@@ -178,8 +179,12 @@ class CqSwDataUpdateCoordinator(DataUpdateCoordinator):
         self._cache_dir = hass.config.path()  # /config
 
     def _next_refresh_str(self) -> str:
-        """下次计划刷新时间 (当前时间 + 刷新间隔)。"""
-        return (dt_util.now() + self._interval).strftime("%Y-%m-%d %H:%M:%S")
+        """下次计划刷新时间 (当前时间 + 实际生效的刷新间隔)。
+
+        失败后间隔会临时缩短为 FAIL_RETRY_HOURS, 所以这里读 update_interval
+        而不是固定的 _interval, 保证「下次刷新」属性显示的是真实时间。
+        """
+        return (dt_util.now() + self.update_interval).strftime("%Y-%m-%d %H:%M:%S")
 
     # ---- 本地缓存 ----
     def _cache_path_for(self, card_no) -> str:
@@ -272,6 +277,8 @@ class CqSwDataUpdateCoordinator(DataUpdateCoordinator):
             data = cache_to_data(cache)
             data["from_cache"] = False
             data["available"] = True
+            # 抓取成功: 恢复正常刷新间隔
+            self.update_interval = self._interval
             # 真实刷新时间 (区别于 updated_at=数据内容变化时间):
             # 每次成功登录抓取都会更新, 用于判断"自动刷新是否在跑"
             data["last_refresh"] = dt_util.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -279,6 +286,8 @@ class CqSwDataUpdateCoordinator(DataUpdateCoordinator):
             data["ladder_prices"] = list(self.tier_prices)
             return data
         except Exception as err:
+            # 抓取失败: 临时缩短间隔, 避免默认 24 小时的情况下干等一整天
+            self.update_interval = timedelta(hours=FAIL_RETRY_HOURS)
             # 内存里还有上一次的数据 -> 沿用 (界面不断档)
             if self.data:
                 _LOGGER.warning("重庆水务更新失败, 沿用上一次数据: %s", err)
@@ -487,7 +496,12 @@ class CqSwStatusSensor(CoordinatorEntity, SensorEntity):
     @property
     def extra_state_attributes(self):
         d = self.coordinator.data or {}
-        attrs = {"刷新间隔(小时)": self.coordinator.interval_hours}
+        attrs = {
+            "刷新间隔(小时)": self.coordinator.interval_hours,
+            "当前生效间隔(小时)": round(
+                self.coordinator.update_interval.total_seconds() / 3600, 2
+            ),
+        }
         if d.get("last_refresh"):
             attrs["最后刷新"] = d["last_refresh"]
         if d.get("next_refresh"):
@@ -532,7 +546,12 @@ class CqSwSourceSensor(CoordinatorEntity, SensorEntity):
     @property
     def extra_state_attributes(self):
         d = self.coordinator.data or {}
-        attrs = {"刷新间隔(小时)": self.coordinator.interval_hours}
+        attrs = {
+            "刷新间隔(小时)": self.coordinator.interval_hours,
+            "当前生效间隔(小时)": round(
+                self.coordinator.update_interval.total_seconds() / 3600, 2
+            ),
+        }
         if d.get("last_refresh"):
             attrs["最后刷新"] = d["last_refresh"]
         if d.get("next_refresh"):

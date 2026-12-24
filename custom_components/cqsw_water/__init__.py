@@ -20,7 +20,14 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.update_coordinator import UpdateFailed
 
 from .api import CqSwApi
-from .const import CONF_PASSWORD, CONF_USERNAME, DOMAIN
+from .const import (
+    CONF_PASSWORD,
+    CONF_SCAN_INTERVAL,
+    CONF_USERNAME,
+    DEFAULT_SCAN_HOURS,
+    DOMAIN,
+    LEGACY_DEFAULT_SCAN_HOURS,
+)
 from .sensor import CqSwDataUpdateCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -139,6 +146,18 @@ async def _async_setup_card(hass: HomeAssistant) -> None:
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # 卡片静态路径 + Lovelace 资源同步只需一次 (多账户共用)
     await _async_setup_card(hass)
+
+    # 1.3.9 起默认刷新间隔 12 -> 24 小时: 仍是旧默认值的条目自动迁移,
+    # 用户手动改过其他数值的保持不动。
+    if entry.data.get(CONF_SCAN_INTERVAL) == LEGACY_DEFAULT_SCAN_HOURS:
+        data = dict(entry.data)
+        data[CONF_SCAN_INTERVAL] = DEFAULT_SCAN_HOURS
+        hass.config_entries.async_update_entry(entry, data=data)
+        _LOGGER.info(
+            "刷新间隔由旧默认 %s 小时调整为 %s 小时",
+            LEGACY_DEFAULT_SCAN_HOURS,
+            DEFAULT_SCAN_HOURS,
+        )
 
     api = CqSwApi(entry.data[CONF_USERNAME], entry.data[CONF_PASSWORD])
     coordinator = CqSwDataUpdateCoordinator(hass, api, entry)
